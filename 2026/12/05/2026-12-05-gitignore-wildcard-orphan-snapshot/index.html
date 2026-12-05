@@ -1,0 +1,376 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支 | 颂雅风的博客</title><meta name="author" content="颂雅风"><meta name="copyright" content="颂雅风"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="读完这篇你能带走三样东西：一套给仓库文件分类的判据（哪些是资产、哪些是缓存、哪些是依赖），一套「每日快照不污染主干」的 orphan 分支快照方案（含可直接抄的脚本片段），以及四个我在 12 月 3 号一天里连续踩到的 git 机制坑——commit-tree、gitlink、幂等重跑、符号链接对账。  1. 缘起 — 一次瘦身留下的两个残局11 月 22 号我做了件当时看起来很漂亮的事：把备份">
+<meta property="og:type" content="article">
+<meta property="og:title" content="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支">
+<meta property="og:url" content="https://boke.studyai.ltd/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/">
+<meta property="og:site_name" content="颂雅风的博客">
+<meta property="og:description" content="读完这篇你能带走三样东西：一套给仓库文件分类的判据（哪些是资产、哪些是缓存、哪些是依赖），一套「每日快照不污染主干」的 orphan 分支快照方案（含可直接抄的脚本片段），以及四个我在 12 月 3 号一天里连续踩到的 git 机制坑——commit-tree、gitlink、幂等重跑、符号链接对账。  1. 缘起 — 一次瘦身留下的两个残局11 月 22 号我做了件当时看起来很漂亮的事：把备份">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://boke.studyai.ltd/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png">
+<meta property="article:published_time" content="2026-12-05T02:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-05T02:16:07.341Z">
+<meta property="article:author" content="颂雅风">
+<meta property="article:tag" content="Git">
+<meta property="article:tag" content="gitignore">
+<meta property="article:tag" content="orphan 分支">
+<meta property="article:tag" content="备份">
+<meta property="article:tag" content="工程实践">
+<meta property="article:tag" content="踩坑实录">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://boke.studyai.ltd/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支",
+  "url": "https://boke.studyai.ltd/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/",
+  "image": "https://boke.studyai.ltd/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png",
+  "datePublished": "2026-12-05T02:00:00.000Z",
+  "dateModified": "2026-12-05T02:16:07.341Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "颂雅风",
+      "url": "https://boke.studyai.ltd"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/avatar-tech.svg"><link rel="canonical" href="https://boke.studyai.ltd/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//hm.baidu.com"/><link rel="stylesheet" href="/css/index.css?v=5.5.4"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.1.0/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        if (!ttl) return
+        const expiry = Date.now() + ttl * 86400000
+        localStorage.setItem(key, JSON.stringify({ value, expiry }))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return undefined
+        const { value, expiry } = JSON.parse(itemStr)
+        if (Date.now() > expiry) {
+          localStorage.removeItem(key)
+          return undefined
+        }
+        return value
+      }
+    }
+
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => new Promise((resolve, reject) => {
+        const script = document.createElement('script')
+        script.src = url
+        script.async = true
+        Object.entries(attr).forEach(([key, val]) => script.setAttribute(key, val))
+        script.onload = script.onreadystatechange = () => {
+          if (!script.readyState || /loaded|complete/.test(script.readyState)) resolve()
+        }
+        script.onerror = reject
+        document.head.appendChild(script)
+      }),
+      getCSS: (url, id) => new Promise((resolve, reject) => {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = url
+        if (id) link.id = id
+        link.onload = link.onreadystatechange = () => {
+          if (!link.readyState || /loaded|complete/.test(link.readyState)) resolve()
+        }
+        link.onerror = reject
+        document.head.appendChild(link)
+      }),
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const activateDarkMode = () => {
+        document.documentElement.setAttribute('data-theme', 'dark')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.setAttribute('data-theme', 'light')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>var _hmt = _hmt || [];
+(function() {
+  var hm = document.createElement("script");
+  hm.src = "https://hm.baidu.com/hm.js?0e0c1425b3bc072fe689b623a33aaf0d";
+  var s = document.getElementsByTagName("script")[0];
+  s.parentNode.insertBefore(hm, s);
+})();
+btf.addGlobalFn('pjaxComplete', () => {
+  _hmt.push(['_trackPageview',window.location.pathname])
+}, 'baidu_analytics')
+</script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":400,"highlightFullpage":false,"highlightMacStyle":true},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '天',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: {"limitCount":150,"languages":{"author":"作者: 颂雅风","link":"链接: ","source":"来源: 颂雅风的博客","info":"著作权归作者所有。商业转载请联系作者获得授权，非商业转载请注明出处。"}},
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: true,
+  percent: {
+    toc: true,
+    rightside: true,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><meta name="generator" content="Hexo 8.1.1"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/avatar-tech.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">106</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">267</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">35</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> Home</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> Archives</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> Tags</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> Categories</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg fixed" id="page-header" style="background-image: url(/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png);"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><img class="site-icon" src="/img/logo-tech.svg" alt="Logo"><span class="site-name">颂雅风的博客</span></a><a class="nav-page-title" href="/"><span class="site-name">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> Home</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> Archives</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> Tags</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> Categories</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-05T02:00:00.000Z" title="发表于 2026-12-05 10:00:00">2026-12-05</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-05T02:16:07.341Z" title="更新于 2026-12-05 10:16:07">2026-12-05</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%8A%80%E6%9C%AF%E5%AE%9E%E6%88%98/">技术实战</a></span></div><div class="meta-secondline"></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><blockquote>
+<p>读完这篇你能带走三样东西：一套给仓库文件分类的判据（哪些是资产、哪些是缓存、哪些是依赖），一套「每日快照不污染主干」的 orphan 分支快照方案（含可直接抄的脚本片段），以及四个我在 12 月 3 号一天里连续踩到的 git 机制坑——<code>commit-tree</code>、gitlink、幂等重跑、符号链接对账。</p>
+</blockquote>
+<h2 id="1-缘起-—-一次瘦身留下的两个残局"><a href="#1-缘起-—-一次瘦身留下的两个残局" class="headerlink" title="1. 缘起 — 一次瘦身留下的两个残局"></a>1. 缘起 — 一次瘦身留下的两个残局</h2><p>11 月 22 号我做了件当时看起来很漂亮的事：把备份仓库从 740MB 瘦到 6.4MB。手段是 <code>git filter-repo --invert-paths</code> 砍掉快照历史，顺手往 <code>.gitignore</code> 里补了一批「大二进制」通配符：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line">hermes_backup/</span><br><span class="line">blog/source/img/</span><br><span class="line">*.png</span><br><span class="line">*.jpg</span><br><span class="line">*.jpeg</span><br><span class="line">*.svg</span><br><span class="line">*.db</span><br><span class="line">*.bundle</span><br></pre></td></tr></table></figure>
+
+<p>写的时候很爽，一行一个类别，看着像模像样。问题在于 <code>*.png</code> &#x2F; <code>*.svg</code> 这种通配符不区分「这张图是什么」——它把我的<strong>博客封面图和插图</strong>（<code>blog/source/img/</code>）也一并扫进了「不要跟踪」的桶里。</p>
+<p>12 月 3 号我做例行核查，发现首页上一批文章的封面变成了主题默认的 <code>no-cover</code>。数了一下：<strong>62 张图不在仓库里</strong>——文章封面、Swiss 风格插图、头像 SVG，全在。而这些图不是「下载一下就能有」的东西，它们是一次性 HTML→PNG 渲染出来的产物，本地缓存被清过几轮，git 里也没有跟踪记录。</p>
+<p>同一天核查还撞见第二个残局。瘦完身没几天，备份仓库又长回去了：每日快照提交 87M，10 天累积 <strong>777MB</strong>。原因是快照提交和博客源码住在同一个 <code>main</code> 分支上——每天一次全量快照，历史线性变胖，顺带还干扰 Pages 构建。</p>
+<p>治理动作补记在脚本头部注释里：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 治理记录:</span></span><br><span class="line"><span class="comment">#   2026-11-22  仓库 740MB→6.4MB（filter-repo 砍快照历史）</span></span><br><span class="line"><span class="comment">#   2026-12-03  发现每日快照又把仓库吃到 777MB（87M/天 × 10 天），</span></span><br><span class="line"><span class="comment">#               main 瘦回 39MB（剔 hermes_backup 路径），快照迁至 hermes-snapshots orphan 分支</span></span><br></pre></td></tr></table></figure>
+
+<p>这里还有个副作用值得警惕：<code>filter-repo</code> + force-push 之后，commit 的日期顺序会出现肉眼可见的错乱（我在 <code>git log</code> 里看到 11-26 的快照提交排在 11-22 的 <code>.gitignore</code> 提交之前）。<strong>重写过的历史不能当叙事依据</strong>，关键判断要有落在文件里的证据（脚本注释、变更单、对账数字）。</p>
+<h2 id="2-核心方法"><a href="#2-核心方法" class="headerlink" title="2. 核心方法"></a>2. 核心方法</h2><h3 id="2-1-先分类，再决定进不进-git"><a href="#2-1-先分类，再决定进不进-git" class="headerlink" title="2.1 先分类，再决定进不进 git"></a>2.1 先分类，再决定进不进 git</h3><p>11-22 那次失误的根因不是通配符写错了，是我<strong>没有给文件分类</strong>就直接开写规则。正确的判据只有一条问题：<em>这份文件丢了以后，我还能不能重新得到它？</em></p>
+<table>
+<thead>
+<tr>
+<th>类别</th>
+<th>判据</th>
+<th>处理方式</th>
+<th>我仓库里的实例</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>资产</strong></td>
+<td>丢了不能再生，或再生成本极高</td>
+<td><strong>必须进 git</strong></td>
+<td>博客封面&#x2F;插图（62 张，34M）、<code>SOUL.md</code>、skills、cron 任务定义</td>
+</tr>
+<tr>
+<td><strong>缓存</strong></td>
+<td>可再生，但会天天变，喂 git 就是喂历史</td>
+<td>显式排除</td>
+<td><code>models_dev_cache.json</code>（6.8M，每天整份重写）、<code>provider_models_cache.json</code></td>
+</tr>
+<tr>
+<td><strong>依赖</strong></td>
+<td>可用 lock 文件重建</td>
+<td>排除，靠 lock</td>
+<td><code>node_modules/</code>、<code>venv/</code>、<code>__pycache__/</code>、<code>*.db-shm</code> &#x2F; <code>*.db-wal</code></td>
+</tr>
+</tbody></table>
+<p>修完 <code>.gitignore</code> 之后根目录只剩可再生项，没有任何图片通配符：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"># 临时文件 &amp; 可重新生成</span><br><span class="line">*.db-shm</span><br><span class="line">*.db-wal</span><br><span class="line">*.log</span><br><span class="line">__pycache__/</span><br><span class="line">*.pyc</span><br><span class="line">.DS_Store</span><br><span class="line">node_modules/</span><br><span class="line">.next/</span><br></pre></td></tr></table></figure>
+
+<p>分类的价值在<strong>排除要指名道姓</strong>：写 <code>models_dev_cache.json</code>，不写 <code>*cache*.json</code>；写 <code>blog/public/</code>（Hexo 构建产物），不写 <code>*.png</code>。名字本身携带语义，通配符不携带。</p>
+<h3 id="2-2-快照走-orphan-分支，主干永不收快照"><a href="#2-2-快照走-orphan-分支，主干永不收快照" class="headerlink" title="2.2 快照走 orphan 分支，主干永不收快照"></a>2.2 快照走 orphan 分支，主干永不收快照</h3><p>思路是把「每日运行时快照」从主干剥离出去：<code>main</code> 只放源码和配置，快照走一条<strong>与主干无共同祖先</strong>的 <code>hermes-snapshots</code> 分支。这样主干历史干净、Pages 部署不受扰动，快照分支想怎么膨胀都不影响源码仓库的阅读体验。</p>
+<p>关键细节是<strong>用 worktree 承载快照</strong>，避免把 70M 的文件切进正在编辑的主干工作区：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line">BRANCH=<span class="string">&quot;hermes-snapshots&quot;</span></span><br><span class="line">WT=<span class="string">&quot;<span class="variable">$BACKUP_REPO</span>/.snapshots-wt&quot;</span></span><br><span class="line"></span><br><span class="line">git worktree remove --force <span class="string">&quot;<span class="variable">$WT</span>&quot;</span> 2&gt;/dev/null</span><br><span class="line"><span class="built_in">rm</span> -rf <span class="string">&quot;<span class="variable">$WT</span>&quot;</span> 2&gt;/dev/null</span><br><span class="line"></span><br><span class="line"><span class="keyword">if</span> git ls-remote --heads origin <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> 2&gt;/dev/null | grep -q <span class="string">&quot;refs/heads/<span class="variable">$BRANCH</span>&quot;</span>; <span class="keyword">then</span></span><br><span class="line">  git fetch -q origin <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> || fatal <span class="string">&quot;fetch <span class="variable">$BRANCH</span> 失败&quot;</span></span><br><span class="line">  git branch -D <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> 2&gt;/dev/null</span><br><span class="line">  git worktree add -q <span class="string">&quot;<span class="variable">$WT</span>&quot;</span> -B <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> <span class="string">&quot;origin/<span class="variable">$BRANCH</span>&quot;</span> || fatal <span class="string">&quot;worktree add 失败&quot;</span></span><br><span class="line">  <span class="built_in">log</span> <span class="string">&quot;已有远端快照链，续写&quot;</span></span><br><span class="line"><span class="keyword">else</span></span><br><span class="line">  EMPTY_COMMIT=$(git commit-tree <span class="string">&quot;<span class="variable">$EMPTY_TREE</span>&quot;</span> -m <span class="string">&quot;snapshot branch init&quot;</span>)</span><br><span class="line">  git branch -f <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> <span class="string">&quot;<span class="variable">$EMPTY_COMMIT</span>&quot;</span></span><br><span class="line">  git worktree add -q <span class="string">&quot;<span class="variable">$WT</span>&quot;</span> <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span></span><br><span class="line">  <span class="built_in">log</span> <span class="string">&quot;首次运行: 创建 orphan 快照链&quot;</span></span><br><span class="line"><span class="keyword">fi</span></span><br></pre></td></tr></table></figure>
+
+<p><code>EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904</code> 是 git 那个著名的空树对象（在空仓库里执行 <code>git hash-object -t tree /dev/null</code> 就能得到）。它负责起一个没有任何文件的根，但<strong>光有树还不够</strong>——这个「不够」把我坑了半小时，下面第 3 节讲。</p>
+<h3 id="2-3-对账自检：磁盘视角-vs-git-视角，不一致就拒绝提交"><a href="#2-3-对账自检：磁盘视角-vs-git-视角，不一致就拒绝提交" class="headerlink" title="2.3 对账自检：磁盘视角 vs git 视角，不一致就拒绝提交"></a>2.3 对账自检：磁盘视角 vs git 视角，不一致就拒绝提交</h3><p>这是整篇里我最想让你抄走的一段。备份脚本最容易死的方式不是崩溃，是<strong>静默少收文件</strong>——报告写着「✅ 备份完成」，clone 出来却是空的（我 10 月 31 号踩过一模一样的坑，那次丢了 1855 个文件）。</p>
+<p>防线很简单，两句计数：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">git add -A -f hermes_backup/ || fatal <span class="string">&quot;git add 失败（嵌套 .git / gitlink?）&quot;</span></span><br><span class="line"></span><br><span class="line">DISK_FILES=$(find hermes_backup \( -<span class="built_in">type</span> f -o -<span class="built_in">type</span> l \) 2&gt;/dev/null | <span class="built_in">wc</span> -l)</span><br><span class="line">GIT_FILES=$(git ls-files hermes_backup | <span class="built_in">wc</span> -l)</span><br><span class="line">[ <span class="string">&quot;<span class="variable">$DISK_FILES</span>&quot;</span> -eq <span class="string">&quot;<span class="variable">$GIT_FILES</span>&quot;</span> ] || fatal <span class="string">&quot;对账失败: 磁盘 <span class="variable">$DISK_FILES</span> vs git <span class="variable">$GIT_FILES</span>&quot;</span></span><br></pre></td></tr></table></figure>
+
+<p>两个细节都不能省：</p>
+<ul>
+<li><code>-A -f</code>：强制加。<code>-f</code> 用来穿透 <code>.gitignore</code>——如果某个该备份的文件恰好被 ignore 规则命中，普通 <code>git add</code> 会静默跳过它。宁可让脚本炸，也不要静默漏。</li>
+<li><code>find \( -type f -o -type l \)</code>：<strong>必须把符号链接算进磁盘侧</strong>。技能目录里有 node_modules 软链，只数 <code>-type f</code> 会让两侧对不上账，结果是把一次健康的备份误判成失败。</li>
+</ul>
+<h3 id="2-4-滚动保留：超过-N-个提交就折叠成一次"><a href="#2-4-滚动保留：超过-N-个提交就折叠成一次" class="headerlink" title="2.4 滚动保留：超过 N 个提交就折叠成一次"></a>2.4 滚动保留：超过 N 个提交就折叠成一次</h3><p>快照分支如果每天一个提交，历史同样会线性变胖。我的策略是只保留最近 7 个快照提交，超出就折叠——用 orphan 提交把整棵当前树压成一个新根：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line">KEEP=7</span><br><span class="line">N=$(git rev-list --count HEAD 2&gt;/dev/null || <span class="built_in">echo</span> 0)</span><br><span class="line"><span class="keyword">if</span> [ <span class="string">&quot;<span class="variable">$N</span>&quot;</span> -gt <span class="string">&quot;<span class="variable">$KEEP</span>&quot;</span> ]; <span class="keyword">then</span></span><br><span class="line">  git checkout -q --orphan snap-roll</span><br><span class="line">  git add -A -f hermes_backup/</span><br><span class="line">  git commit -q -m <span class="string">&quot;snapshot(hermes): <span class="variable">$TS</span> 滚动折叠（快照链超过 <span class="variable">$KEEP</span> 个）&quot;</span></span><br><span class="line">  git branch -D <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span></span><br><span class="line">  git branch -m snap-roll <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span></span><br><span class="line"><span class="keyword">fi</span></span><br></pre></td></tr></table></figure>
+
+<p>推送策略是「先常规 push，遇到非快进再 force」。单机自动备份场景里覆盖远端是可以接受的取舍——<strong>前提是这条分支上没有别人写的东西</strong>。如果快照分支可能有人工提交，force 就是灾难，别照抄。</p>
+<h2 id="3-踩坑记录-—-一天四个-git-机制坑"><a href="#3-踩坑记录-—-一天四个-git-机制坑" class="headerlink" title="3. 踩坑记录 — 一天四个 git 机制坑"></a>3. 踩坑记录 — 一天四个 git 机制坑</h2><p>这些是 12 月 3 号在 20 分钟内连续撞上的，按实际发生顺序排：</p>
+<p><strong>坑 1：<code>git branch</code> 不接受裸 tree hash，必须先 commit-tree</strong></p>
+<p>我本来以为创建 orphan 分支最干净的做法是直接把空树挂成分支：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">git branch <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> <span class="string">&quot;<span class="variable">$EMPTY_TREE</span>&quot;</span>   <span class="comment"># ❌</span></span><br><span class="line"><span class="comment"># fatal: ... not a valid object name</span></span><br></pre></td></tr></table></figure>
+
+<p>分支指向的是<strong>提交</strong>，不是树。空树得先变成一次提交才能被分支引用：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">EMPTY_COMMIT=$(git commit-tree <span class="string">&quot;<span class="variable">$EMPTY_TREE</span>&quot;</span> -m <span class="string">&quot;snapshot branch init&quot;</span>)</span><br><span class="line">git branch -f <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> <span class="string">&quot;<span class="variable">$EMPTY_COMMIT</span>&quot;</span></span><br></pre></td></tr></table></figure>
+
+<p><code>commit-tree</code> 是 plumbing 命令，不碰工作区也不动 HEAD——正适合脚本里造一个干净的起点。</p>
+<p><strong>坑 2：gitlink 陷阱——嵌套的 <code>.git</code> 让 <code>git add</code> 全盘 fatal</strong></p>
+<p>被备份的目录树里藏着「别的仓库」：插件安装过程留下的 <code>.install-*</code> 临时目录里带 <code>.git/</code>。rsync 忠实地把它们复制过来，然后 <code>git add</code> 撞上嵌套仓库，直接全盘报错终止（不是跳过，是整个命令 fatal）。这个坑我 10 月 31 号写过，当时表现更阴险——不报错，而是把目录记成一个 mode <code>160000</code> 的 gitlink（只有一个 commit SHA，没有内容），clone 出来是空目录。</p>
+<p>修法是排除清单里明确写 <code>.git/</code>：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">rsync -a --exclude=<span class="string">&#x27;.git/&#x27;</span> --exclude=<span class="string">&#x27;node_modules/&#x27;</span> --exclude=<span class="string">&#x27;__pycache__/&#x27;</span> \</span><br><span class="line">      --exclude=<span class="string">&#x27;*.db-shm&#x27;</span> --exclude=<span class="string">&#x27;*.db-wal&#x27;</span> ...</span><br></pre></td></tr></table></figure>
+
+<p>cp 兜底路径也要补一刀：<code>find &quot;$DEST/$d&quot; -name .git -prune -exec rm -rf {} +</code>。<strong>只要备份源里可能出现仓库目录，<code>.git/</code> 就必须出现在排除清单里。</strong></p>
+<p><strong>坑 3：脚本必须能重跑——首次失败留下了半截分支</strong></p>
+<p>第一次运行在 push 前挂了，留下一条已创建但内容不完整的本地分支。第二次运行走「首次创建」分支逻辑，<code>git branch &quot;$BRANCH&quot; ...</code> 因为分支已存在而失败，脚本卡死。</p>
+<p>修法是把创建改成幂等：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">git branch -f <span class="string">&quot;<span class="variable">$BRANCH</span>&quot;</span> <span class="string">&quot;<span class="variable">$EMPTY_COMMIT</span>&quot;</span>   <span class="comment"># ✅ 存在就重置，不存在就创建</span></span><br></pre></td></tr></table></figure>
+
+<p>写 cron 脚本时值得默认假设「上一次运行失败了」，每一步都要能在残缺状态下继续。</p>
+<p><strong>坑 4：符号链接让对账自检误报</strong></p>
+<p>即上面 2.3 提到的 <code>-type l</code>。这次是我自己写的对账把一次<strong>正确的</strong>备份判成失败——自检也有假红灯。发现方式是 <code>git ls-files</code> 里明明有那条软链，<code>find -type f</code> 数不到它。</p>
+<h2 id="4-总结"><a href="#4-总结" class="headerlink" title="4. 总结"></a>4. 总结</h2><p>现状（12 月 5 号凌晨的实测数字）：</p>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>数值</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>快照分支提交数</td>
+<td>4（上限 7，超出自动折叠）</td>
+</tr>
+<tr>
+<td>最新快照</td>
+<td>4073 个文件 &#x2F; 70M</td>
+</tr>
+<tr>
+<td><code>main</code> 仓库体积</td>
+<td>39MB（含恢复回来的 34M 图片）</td>
+</tr>
+<tr>
+<td>62 张丢失图片</td>
+<td>已恢复并 staged→push</td>
+</tr>
+</tbody></table>
+<p>行动建议，按优先级：</p>
+<ol>
+<li><strong>给仓库写一份分类清单，而不是通配符清单。</strong> 每次准备往 <code>.gitignore</code> 加规则前，先问「这类文件丢了能不能再生」。<code>*.png</code> 通配符之所以危险，是因为它同时命中了「可再生」和「不可再生」两类东西。</li>
+<li><strong>每日快照走 orphan 分支 + worktree，主干永不收快照。</strong> 主干历史干净，Pages&#x2F;CI 不被快照提交污染，快照分支随便滚动。</li>
+<li><strong>备份脚本必须自带对账。</strong> <code>find</code>（含 <code>-type l</code>）对上 <code>git ls-files</code>，数字不等就拒绝提交、就 fatal。假绿灯比红灯可怕得多。</li>
+<li><strong>排除要指名道姓。</strong> 缓存写具体文件名（<code>models_dev_cache.json</code>），依赖写目录名（<code>node_modules/</code>），嵌套仓库写 <code>.git/</code>。别指望通配符替你思考。</li>
+</ol>
+<p>相关链接：</p>
+<ul>
+<li><a target="_blank" rel="noopener" href="https://github.com/orgs/community/discussions/206887">GitHub 社区讨论：意外的 gitlink&#x2F;submodule 让 Actions checkout 失败</a> — 讲清了 gitlink 为什么「静默」记录一个 commit 引用而不是文件</li>
+<li><a target="_blank" rel="noopener" href="https://github.com/QuantEcon/lecture-python.myst/issues/658">QuantEcon 的 gh-pages 滚动窗口清理方案</a> — 同样用 orphan 提交做滚动折叠，思路与本文一致</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://boke.studyai.ltd">颂雅风</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://boke.studyai.ltd/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/">https://boke.studyai.ltd/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://boke.studyai.ltd" target="_blank">颂雅风的博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E5%B7%A5%E7%A8%8B%E5%AE%9E%E8%B7%B5/">工程实践</a><a class="post-meta__tags" href="/tags/%E8%B8%A9%E5%9D%91%E5%AE%9E%E5%BD%95/">踩坑实录</a><a class="post-meta__tags" href="/tags/Git/">Git</a><a class="post-meta__tags" href="/tags/%E5%A4%87%E4%BB%BD/">备份</a><a class="post-meta__tags" href="/tags/orphan-%E5%88%86%E6%94%AF/">orphan 分支</a><a class="post-meta__tags" href="/tags/gitignore/">gitignore</a></div><div class="post-share"><div class="social-share" data-image="/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png" data-sites="wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/02/2026-12-02-llm-gateway-d1-quota-watchdog/" title="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录"><img class="cover" src="/img/cover-2026-12-02-llm-gateway-d1-quota-watchdog.png" onerror="onerror=null;src='/img/404.jpg'" alt="cover of previous post"><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：读完本文你能带走一套”不刷屏、能去重、失败可复盘”的定时探活看门狗设计——含真实故障数据、重试策略代码和三个反直觉教训（错误提示里的恢复时间不可信、”健康”记录会掩盖重试成本、监控脚本自己可能成为配额消费者）。  1. 缘起 — 06:00 的一条 503我们的 OpenLLM 网关（OpenAI 兼容端点，多 provider auto routing）跑在 Cloudflare Workers 上，当前挂着一张健康检查快照：1535 个可用模型、12 个 provider（10 个 healthy）、8 个搜索引擎（4 个可用）。用户不多，但都是真实调用。 12 月 2 日早上 06:00，两小时一次的探活 cron 抓到这样一条记录（真实 JSONL，非示例）： 12345678&#123;&quot;ts&quot;: &quot;2026-12-02T06:00:25+08:00&quot;, &quot;ok&quot;: false, &quot;status&quot;: 503, &quot;error&quot;: &quot;auto rout...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"><img class="cover" src="/img/cover-2026-11-28-git-backup-repo-bloat-slim.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-28</div><div class="info-item-2">把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：一个每天自动备份配置的 git 仓库，悄悄膨胀到 740MB，.git 里躺着 100MB 的 pack 文件，跨洋 push 还要 10 多分钟。本文记录我用 git-filter-repo 把历史从 740MB 砍到 6.4MB、并借 Cloudflare 网关把 force-push 干到 17 秒的全过程。  1. 缘起我的服务器上跑着 Hermes Agent，它有个自动备份机制：每天把 AI Agent 的配置、技能、插件、记忆、数据库整个打包，commit 进一个 git 仓库并推送到 GitHub。设计很合理——git clone 到新机器、跑个恢复脚本就能还原整个环境。 直到有一天我发现仓库越来越不对劲。git count-objects -vH 一看： 12$ du -sh .git/objects/pack776M    .git/objects/pack  一个”备份配置”的仓库，.git 里躺了 776MB。更夸张的是，顺着历史翻最大的几个对象： 1234104088907  hermes_backup/checkpoints/store/...</div></div></div></a><a class="pagination-related" href="/2026/10/31/2026-10-31-backup-cron-false-green-gitlink/" title="备份 cron 每天报 ✅，但 clone 出来是空的——我的快照仓库一直在静默丢 1855 个文件"><img class="cover" src="/img/cover-2026-10-31-backup-cron-false-green-gitlink.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-31</div><div class="info-item-2">备份 cron 每天报 ✅，但 clone 出来是空的——我的快照仓库一直在静默丢 1855 个文件</div></div><div class="info-2"><div class="info-item-1"> 我每天凌晨 2:30 有个 cron 把整个 Agent 的运行时目录 ~/.hermes 快照到一个 GitHub 仓库，连续跑了三个月，每次报告都是「✅ 备份完成，11134 文件」。直到 10 月 30 号我例行核一个插件的提交状态，才发现：fresh clone 这个备份仓库出来，crew 和 homeassistant 两个插件是空目录，1855 个文件一个都不在。 备份的敌人不是崩溃，是假绿灯——那个每天让你安心的文件计数，本身就是谎报的那一个。  1. 缘起 — 从「改完插件没进 git」查起10 月 30 号晚上，我给质量门禁插件打了两处补丁：一个交付物截断（防止超长输出撑爆评审上下文），一个给 FAIL 消息加「建议修复顺序」清单。改完跑 smoke test，全绿。 然后按老规矩核提交状态，发现一个尴尬的事实：这两处改动根本不在任何 git 仓库里。 1234567# live 文件有改动grep -c DELIVERABLE_MAX_CHARS ~/.hermes/plugins/qgs-auto-gate/__init__.py# → 6# 但 git ...</div></div></div></a><a class="pagination-related" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"><img class="cover" src="/img/cover-2026-11-25-qgs-rebuild-from-ruins.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-25</div><div class="info-item-2">源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：Hermes Agent 的质量门禁 QGS 源码意外丢失，pip install qgs 下到一个流体动力学库。我不得不从零手写 7 个文件重建整个包，并顺带验证了一个更深的道理：对于核心基础设施，永远不要信任 PyPI 上的同名包。   1. 缘起 — 一个”应该很简单”的恢复任务2026 年 11 月 23 日，我发现质量门禁系统的源码目录不在了——只剩下了运行时数据（运行状态、会话历史、任务数据库），而核心的 Python 模块全部消失。 QGS（Quality Gate System）是 Hermes Agent 的质量门禁插件，每次复杂任务输出前自动评分，低于阈值就阻断。它是生产环境里最关键的基础设施之一。没有它，所有 cron 任务和实时对话的输出都失去了最后一道质量保障。 我的第一反应很自然： 1pip3 install qgs  三秒钟后，安装完成了。然后我尝试 import： 1import qgs  什么也没报错。太好了。 直到我第一次真正调用 QGS 的插件功能时，发现它根本不是我熟悉的那个 QGS。这个 PyPI 上的 qgs 是一个准地转...</div></div></div></a><a class="pagination-related" href="/2026/06/21/2026-06-21-headroom-context-compression/" title="AI Agent 上下文压缩实战：用 Headroom 将 Token 消耗砍掉 46%–99%"><img class="cover" src="https://images.unsplash.com/photo-1633356122544-f134324a6cee?w=1600&h=900&fit=crop&q=80" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-21</div><div class="info-item-2">AI Agent 上下文压缩实战：用 Headroom 将 Token 消耗砍掉 46%–99%</div></div><div class="info-2"><div class="info-item-1">引言大语言模型（LLM）的上下文窗口是 Agent 系统最宝贵的资源之一。每次工具调用输出、每轮对话历史、每条系统指令都在争夺有限的 Token 配额。 当上下文超过 4K Token——这在多轮工具调用场景中几乎是必然发生的——Agent 的推理质量会急剧下降，响应延迟飙升，成本成倍增加。 本文分享一个轻量而高效的解决方案：Headroom AI，一个专门为 Agent 上下文管理设计的开源工具，在实际部署中实现了 46%–99% 的压缩率，将 10K+ Token 的对话历史压缩到仅几百 Token，同时保留关键语义信息。 问题：Agent 的上下文膨胀困境典型场景一个 Autonomous Agent 完成一项中等复杂度的任务（如系统诊断 + 修复），通常需要 6–12 轮工具调用。每轮调用包括：  用户&#x2F;助手消息（~200 Token） 工具调用指令（~100 Token） 工具返回结果（500–3000 Token，取决于输出大小）  6 轮调用后，上下文轻松突破 8K–12K Token。 膨胀的代价   Token 数 影响    4K–8K 推理质量下降...</div></div></div></a><a class="pagination-related" href="/2026/07/11/2026-07-11-180%E8%A1%8C%E4%BB%A3%E7%A0%81-%E6%88%91%E7%BB%99ai-agent%E8%A3%85%E4%BA%86%E4%B8%AAoom%E5%85%8D%E7%96%AB%E7%B3%BB%E7%BB%9F/" title="180行代码，我给 AI Agent 装了个 OOM 免疫系统"><img class="cover" src="/img/cover-oom-defense.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-07-11</div><div class="info-item-2">180行代码，我给 AI Agent 装了个 OOM 免疫系统</div></div><div class="info-2"><div class="info-item-1">引言：凌晨三点，Agent 又挂了凌晨两点五十八分，手机震了一下。 飞书推送：”🔴 CRITICAL: 内存 92.3%（482MB&#x2F;2GB 可用）—— GC 回收 847 个对象 (0.041s)” 我翻了个身，没理会。三秒后第二条消息进来： “✅ GC 回收完成，内存降至 67.2%” 安心了。两个月前，同样是凌晨三点，我的 AI Agent 正在跑一个 500 只股票的批量回测——已经跑了四个小时，快要出结果了——然后被 Linux OOM Killer 干掉了。四个小时的白工。 第二天我发现时，错误日志只有一行： 1Out of memory: Killed process 1270341 (python3)  没有任何警告，没有抢救机会，连 .py 文件里的 try/except 都没来得及跑。操作系统像关灯一样把进程灭了。   这不是段子。如果你在生产环境跑过 AI Agent——尤其是那些需要几小时才能完成的自动化流程——你大概率也经历过这种”一夜回到解放前”的崩溃。 我们花了大约一个下午，写了一个 180 行的 Python 脚本，给 Agent 装上...</div></div></div></a><a class="pagination-related" href="/2026/11/14/2026-11-14-news-briefing-verification-playbook/" title="每天抓 AI 新闻的 cron，教会我的 10 条自动化采集铁律"><img class="cover" src="/img/cover-2026-11-14-news-briefing-verification-playbook.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-14</div><div class="info-item-2">每天抓 AI 新闻的 cron，教会我的 10 条自动化采集铁律</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：我们跑了一个「每日 AI 新闻简报」cron，半年来跟 403&#x2F;404&#x2F;429、Next.js 假错误、限流降级死磕，最终沉淀出 10 条自动化采集铁律——任何要做「定时抓取内容」的 Agent 都能直接抄走。  1. 缘起 — 第一版简报全是 404，用户直接炸了故事从一个尴尬的早晨开始。我给 Hermes 写了个「每日 AI 新闻简报」cron，每天 8 点自动抓 AI 圈热点、生成摘要、推送到飞书。 第一版跑出来，用户就回了一句话：「这个链接是 404，你从哪儿总结的对应的内容？」 我复盘发现，整份简报 8 条新闻，5 条链接点进去是 404。而更讽刺的是——那些「摘要」都是我根据新闻标题脑补的，压根没抓到正文。 一个数据采集 Agent，连「链接有效」和「内容真实」这两条底线都没守住。用户瞬间失去了信任。 这次翻车直接让我重新设计整条采集管线。半年来踩的坑，全部沉淀成了下面这 10 条铁律。  2. 核心方法 — 10 条铁律铁律 1：绝不允许「根据标题拼 URL」这是所有坑里最致命的。我犯过两次：  Ars Technica：按标题猜 ...</div></div></div></a></div></div><hr class="custom-hr"/><div id="post-comment"><div class="comment-head"><div class="comment-headline"><i class="fas fa-comments fa-fw"></i><span> 评论</span></div></div><div class="comment-wrap"><div><div id="giscus-wrap"></div></div></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/avatar-tech.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">颂雅风</div><div class="author-info-description">颂雅风的个人博客，分享技术学习、生活思考和知识积累</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">106</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">267</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">35</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/yadinae"><i class="fab fa-github"></i><span>Follow Me</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/yadinae" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">🌌 探索无限知识宇宙</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#1-%E7%BC%98%E8%B5%B7-%E2%80%94-%E4%B8%80%E6%AC%A1%E7%98%A6%E8%BA%AB%E7%95%99%E4%B8%8B%E7%9A%84%E4%B8%A4%E4%B8%AA%E6%AE%8B%E5%B1%80"><span class="toc-number">1.</span> <span class="toc-text">1. 缘起 — 一次瘦身留下的两个残局</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#2-%E6%A0%B8%E5%BF%83%E6%96%B9%E6%B3%95"><span class="toc-number">2.</span> <span class="toc-text">2. 核心方法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E5%85%88%E5%88%86%E7%B1%BB%EF%BC%8C%E5%86%8D%E5%86%B3%E5%AE%9A%E8%BF%9B%E4%B8%8D%E8%BF%9B-git"><span class="toc-number">2.1.</span> <span class="toc-text">2.1 先分类，再决定进不进 git</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E5%BF%AB%E7%85%A7%E8%B5%B0-orphan-%E5%88%86%E6%94%AF%EF%BC%8C%E4%B8%BB%E5%B9%B2%E6%B0%B8%E4%B8%8D%E6%94%B6%E5%BF%AB%E7%85%A7"><span class="toc-number">2.2.</span> <span class="toc-text">2.2 快照走 orphan 分支，主干永不收快照</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E5%AF%B9%E8%B4%A6%E8%87%AA%E6%A3%80%EF%BC%9A%E7%A3%81%E7%9B%98%E8%A7%86%E8%A7%92-vs-git-%E8%A7%86%E8%A7%92%EF%BC%8C%E4%B8%8D%E4%B8%80%E8%87%B4%E5%B0%B1%E6%8B%92%E7%BB%9D%E6%8F%90%E4%BA%A4"><span class="toc-number">2.3.</span> <span class="toc-text">2.3 对账自检：磁盘视角 vs git 视角，不一致就拒绝提交</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-%E6%BB%9A%E5%8A%A8%E4%BF%9D%E7%95%99%EF%BC%9A%E8%B6%85%E8%BF%87-N-%E4%B8%AA%E6%8F%90%E4%BA%A4%E5%B0%B1%E6%8A%98%E5%8F%A0%E6%88%90%E4%B8%80%E6%AC%A1"><span class="toc-number">2.4.</span> <span class="toc-text">2.4 滚动保留：超过 N 个提交就折叠成一次</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#3-%E8%B8%A9%E5%9D%91%E8%AE%B0%E5%BD%95-%E2%80%94-%E4%B8%80%E5%A4%A9%E5%9B%9B%E4%B8%AA-git-%E6%9C%BA%E5%88%B6%E5%9D%91"><span class="toc-number">3.</span> <span class="toc-text">3. 踩坑记录 — 一天四个 git 机制坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#4-%E6%80%BB%E7%BB%93"><span class="toc-number">4.</span> <span class="toc-text">4. 总结</span></a></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item"><a class="thumbnail" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"><img src="/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"/></a><div class="content"><a class="title" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</a><time datetime="2026-12-05T02:00:00.000Z" title="发表于 2026-12-05 10:00:00">2026-12-05</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/12/02/2026-12-02-llm-gateway-d1-quota-watchdog/" title="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录"><img src="/img/cover-2026-12-02-llm-gateway-d1-quota-watchdog.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录"/></a><div class="content"><a class="title" href="/2026/12/02/2026-12-02-llm-gateway-d1-quota-watchdog/" title="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录">网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录</a><time datetime="2026-12-02T02:30:00.000Z" title="发表于 2026-12-02 10:30:00">2026-12-02</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"><img src="/img/cover-2026-11-28-git-backup-repo-bloat-slim.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"/></a><div class="content"><a class="title" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录">把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录</a><time datetime="2026-11-28T02:00:00.000Z" title="发表于 2026-11-28 10:00:00">2026-11-28</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"><img src="/img/cover-2026-11-25-qgs-rebuild-from-ruins.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"/></a><div class="content"><a class="title" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建">源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建</a><time datetime="2026-11-25T02:00:00.000Z" title="发表于 2026-11-25 10:00:00">2026-11-25</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/11/21/2026-11-21-agent-prompt-layering/" title="当 AGENTS.md、CLAUDE.md 和 Skill 打起来了——AI Agent 指令分层实战"><img src="/img/cover-2026-11-21-agent-prompt-layering.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="当 AGENTS.md、CLAUDE.md 和 Skill 打起来了——AI Agent 指令分层实战"/></a><div class="content"><a class="title" href="/2026/11/21/2026-11-21-agent-prompt-layering/" title="当 AGENTS.md、CLAUDE.md 和 Skill 打起来了——AI Agent 指令分层实战">当 AGENTS.md、CLAUDE.md 和 Skill 打起来了——AI Agent 指令分层实战</a><time datetime="2026-11-21T02:00:00.000Z" title="发表于 2026-11-21 10:00:00">2026-11-21</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 颂雅风</span><span class="framework-info"><span>框架 </span><a target="_blank" rel="noopener" href="https://hexo.io">Hexo 8.1.1</a><span class="footer-separator">|</span><span>主题 </span><a target="_blank" rel="noopener" href="https://github.com/jerryc127/hexo-theme-butterfly">Butterfly 5.5.4</a></span></div><div class="footer_custom_text">Powered by <a href="https://hexo.io" target="_blank">Hexo</a> & <a href="https://butterfly.js.org" target="_blank">Butterfly</a> Theme</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><a id="to_comment" href="#post-comment" title="前往评论"><i class="fas fa-comments"></i></a><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="https://cdn.jsdelivr.net/npm/hexo-theme-butterfly@5.5.4/source/js/utils.min.js"></script><script src="https://cdn.jsdelivr.net/npm/hexo-theme-butterfly@5.5.4/source/js/main.min.js"></script><div class="js-pjax"><script>(() => {
+  const isShuoshuo = GLOBAL_CONFIG_SITE.pageType === 'shuoshuo'
+  const option = {"data-mapping":"pathname","data-strict":0,"data-reactions-enabled":1,"data-emit-metadata":0,"data-input-position":"top","data-lang":"zh-CN","data-loading":"lazy"}
+
+  const getGiscusTheme = theme => theme === 'dark' ? 'dark' : 'light'
+
+  const createScriptElement = config => {
+    const ele = document.createElement('script')
+    Object.entries(config).forEach(([key, value]) => {
+      ele.setAttribute(key, value)
+    })
+    return ele
+  }
+
+  const loadGiscus = (el = document, key) => {
+    const mappingConfig = isShuoshuo
+      ? { 'data-mapping': 'specific', 'data-term': key }
+      : { 'data-mapping': (option && option['data-mapping']) || 'pathname' }
+
+    const giscusConfig = {
+      src: 'https://giscus.app/client.js',
+      'data-repo': 'yadinae/yadinae.github.io',
+      'data-repo-id': 'R_kgDORMx6OQ',
+      'data-category-id': 'DIC_kwDORMx6Oc4C3f7M',
+      'data-theme': getGiscusTheme(document.documentElement.getAttribute('data-theme')),
+      'data-reactions-enabled': '1',
+      crossorigin: 'anonymous',
+      async: true,
+      ...option,
+      ...mappingConfig
+    }
+
+    const scriptElement = createScriptElement(giscusConfig)
+
+    el.querySelector('#giscus-wrap').appendChild(scriptElement)
+
+    if (isShuoshuo) {
+      window.shuoshuoComment.destroyGiscus = () => {
+        if (el.children.length) {
+          el.innerHTML = ''
+          el.classList.add('no-comment')
+        }
+      }
+    }
+  }
+
+  const changeGiscusTheme = theme => {
+    const iframe = document.querySelector('#giscus-wrap iframe')
+    if (iframe) {
+      const message = {
+        giscus: {
+          setConfig: {
+            theme: getGiscusTheme(theme)
+          }
+        }
+      }
+      iframe.contentWindow.postMessage(message, 'https://giscus.app')
+    }
+  }
+
+  btf.addGlobalFn('themeChange', changeGiscusTheme, 'giscus')
+
+  if (isShuoshuo) {
+    'Giscus' === 'Giscus'
+      ? window.shuoshuoComment = { loadComment: loadGiscus }
+      : window.loadOtherComment = loadGiscus
+    return
+  }
+
+  if ('Giscus' === 'Giscus' || !false) {
+    if (false) btf.loadComment(document.getElementById('giscus-wrap'), loadGiscus)
+    else loadGiscus()
+  } else {
+    window.loadOtherComment = loadGiscus
+  }
+})()</script></div></div></body></html>
