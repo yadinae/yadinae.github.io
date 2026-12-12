@@ -1,0 +1,362 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透 | 颂雅风的博客</title><meta name="author" content="颂雅风"><meta name="copyright" content="颂雅风"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="读完这篇你能带走三样东西：一套把 GitHub MCP server 从已归档的 npm 包迁到官方 Go 二进制的完整流程（审计命令、校验姿势、配置形状、stdio 端到端验证脚本，都能直接抄）；一个反直觉的 Agent 运行时陷阱——密钥脱敏层改的是写进去的输入，而且回读也看不见；以及我在 12 月 11 号这次迁移里连续踩到的 5 个坑。  1. 缘起 — 一个还在正常跑的死包我的 Git">
+<meta property="og:type" content="article">
+<meta property="og:title" content="我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透">
+<meta property="og:url" content="https://boke.studyai.ltd/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/">
+<meta property="og:site_name" content="颂雅风的博客">
+<meta property="og:description" content="读完这篇你能带走三样东西：一套把 GitHub MCP server 从已归档的 npm 包迁到官方 Go 二进制的完整流程（审计命令、校验姿势、配置形状、stdio 端到端验证脚本，都能直接抄）；一个反直觉的 Agent 运行时陷阱——密钥脱敏层改的是写进去的输入，而且回读也看不见；以及我在 12 月 11 号这次迁移里连续踩到的 5 个坑。  1. 缘起 — 一个还在正常跑的死包我的 Git">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://boke.studyai.ltd/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png">
+<meta property="article:published_time" content="2026-12-12T02:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-12T02:28:37.462Z">
+<meta property="article:author" content="颂雅风">
+<meta property="article:tag" content="Agent 安全">
+<meta property="article:tag" content="GitHub MCP">
+<meta property="article:tag" content="MCP">
+<meta property="article:tag" content="密钥管理">
+<meta property="article:tag" content="工程实践">
+<meta property="article:tag" content="踩坑实录">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://boke.studyai.ltd/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透",
+  "url": "https://boke.studyai.ltd/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/",
+  "image": "https://boke.studyai.ltd/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png",
+  "datePublished": "2026-12-12T02:00:00.000Z",
+  "dateModified": "2026-12-12T02:28:37.462Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "颂雅风",
+      "url": "https://boke.studyai.ltd"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/avatar-tech.svg"><link rel="canonical" href="https://boke.studyai.ltd/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//hm.baidu.com"/><link rel="stylesheet" href="/css/index.css?v=5.5.4"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.1.0/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        if (!ttl) return
+        const expiry = Date.now() + ttl * 86400000
+        localStorage.setItem(key, JSON.stringify({ value, expiry }))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return undefined
+        const { value, expiry } = JSON.parse(itemStr)
+        if (Date.now() > expiry) {
+          localStorage.removeItem(key)
+          return undefined
+        }
+        return value
+      }
+    }
+
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => new Promise((resolve, reject) => {
+        const script = document.createElement('script')
+        script.src = url
+        script.async = true
+        Object.entries(attr).forEach(([key, val]) => script.setAttribute(key, val))
+        script.onload = script.onreadystatechange = () => {
+          if (!script.readyState || /loaded|complete/.test(script.readyState)) resolve()
+        }
+        script.onerror = reject
+        document.head.appendChild(script)
+      }),
+      getCSS: (url, id) => new Promise((resolve, reject) => {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = url
+        if (id) link.id = id
+        link.onload = link.onreadystatechange = () => {
+          if (!link.readyState || /loaded|complete/.test(link.readyState)) resolve()
+        }
+        link.onerror = reject
+        document.head.appendChild(link)
+      }),
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const activateDarkMode = () => {
+        document.documentElement.setAttribute('data-theme', 'dark')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.setAttribute('data-theme', 'light')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>var _hmt = _hmt || [];
+(function() {
+  var hm = document.createElement("script");
+  hm.src = "https://hm.baidu.com/hm.js?0e0c1425b3bc072fe689b623a33aaf0d";
+  var s = document.getElementsByTagName("script")[0];
+  s.parentNode.insertBefore(hm, s);
+})();
+btf.addGlobalFn('pjaxComplete', () => {
+  _hmt.push(['_trackPageview',window.location.pathname])
+}, 'baidu_analytics')
+</script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":400,"highlightFullpage":false,"highlightMacStyle":true},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '天',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: {"limitCount":150,"languages":{"author":"作者: 颂雅风","link":"链接: ","source":"来源: 颂雅风的博客","info":"著作权归作者所有。商业转载请联系作者获得授权，非商业转载请注明出处。"}},
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: true,
+  percent: {
+    toc: true,
+    rightside: true,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><meta name="generator" content="Hexo 8.1.1"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/avatar-tech.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">107</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">270</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">35</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> Home</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> Archives</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> Tags</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> Categories</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg fixed" id="page-header" style="background-image: url(/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png);"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><img class="site-icon" src="/img/logo-tech.svg" alt="Logo"><span class="site-name">颂雅风的博客</span></a><a class="nav-page-title" href="/"><span class="site-name">我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> Home</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> Archives</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> Tags</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> Categories</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-12T02:00:00.000Z" title="发表于 2026-12-12 10:00:00">2026-12-12</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-12T02:28:37.462Z" title="更新于 2026-12-12 10:28:37">2026-12-12</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%8A%80%E6%9C%AF%E5%AE%9E%E6%88%98/">技术实战</a></span></div><div class="meta-secondline"></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><blockquote>
+<p>读完这篇你能带走三样东西：一套把 GitHub MCP server 从<strong>已归档的 npm 包</strong>迁到<strong>官方 Go 二进制</strong>的完整流程（审计命令、校验姿势、配置形状、stdio 端到端验证脚本，都能直接抄）；一个反直觉的 Agent 运行时陷阱——<strong>密钥脱敏层改的是写进去的输入，而且回读也看不见</strong>；以及我在 12 月 11 号这次迁移里连续踩到的 5 个坑。</p>
+</blockquote>
+<h2 id="1-缘起-—-一个还在正常跑的死包"><a href="#1-缘起-—-一个还在正常跑的死包" class="headerlink" title="1. 缘起 — 一个还在正常跑的死包"></a>1. 缘起 — 一个还在正常跑的死包</h2><p>我的 GitHub MCP server 一直是 npm 上的 <code>@modelcontextprotocol/server-github</code>，配置长这样：</p>
+<figure class="highlight yaml"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">github:</span></span><br><span class="line">  <span class="attr">command:</span> <span class="string">node</span></span><br><span class="line">  <span class="attr">args:</span></span><br><span class="line">    <span class="bullet">-</span> <span class="string">&lt;你的全局</span> <span class="string">npm</span> <span class="string">目录&gt;/@modelcontextprotocol/server-github/dist/index.js</span></span><br></pre></td></tr></table></figure>
+
+<p>它跑得很正常，所以一直没动。但它其实是早期那批 reference server 之一：npm 上已经标了 <strong>“Package no longer supported”</strong>，源码躺在 <code>modelcontextprotocol/servers-archived</code> 里归档——不再修 bug，不再加工具。官方在维护的是 GitHub 自己写的 Go 实现 <code>github/github-mcp-server</code>。我核对过 GitHub 的 releases 接口：最新是 <strong>v2.3.0，2026-11-24 发布</strong>，goreleaser 产物，同批带 <code>checksums.txt</code>。</p>
+<p>顺手还有第二件事：那个 PAT 是<strong>直接写在配置正文里的</strong>。既然要动配置，就把它搬进 <code>.env</code>，配置里只留 <code>${VAR}</code>。</p>
+<p>范围比一开始想的大：主配置 + <code>coder</code> &#x2F; <code>research</code> &#x2F; <code>critic</code> &#x2F; <code>writer</code> 四个 profile，一共 5 份配置、5 份环境文件。多 bot 架构里，”改一个配置”从来不是改一个配置。</p>
+<h2 id="2-核心方法-—-四步迁移-一条纪律"><a href="#2-核心方法-—-四步迁移-一条纪律" class="headerlink" title="2. 核心方法 — 四步迁移 + 一条纪律"></a>2. 核心方法 — 四步迁移 + 一条纪律</h2><h3 id="Step-0-审计：把归档包名当依赖漏洞来搜"><a href="#Step-0-审计：把归档包名当依赖漏洞来搜" class="headerlink" title="Step 0 审计：把归档包名当依赖漏洞来搜"></a>Step 0 审计：把归档包名当依赖漏洞来搜</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">grep -rnE <span class="string">&quot;server-github|mcp/github&quot;</span> &lt;你的 agent 配置目录&gt; \</span><br><span class="line">  --include=<span class="string">&quot;*.yaml&quot;</span> --include=<span class="string">&quot;*.json&quot;</span> \</span><br><span class="line">  | grep -vE <span class="string">&quot;backups/|logs/|sessions/&quot;</span></span><br></pre></td></tr></table></figure>
+
+<p><code>grep -v</code> 那半行是必要的：不排除备份与日志，命中全是历史噪声，你会误以为”已经改完了”。审计范围要覆盖所有 profile，不只是主配置。</p>
+<h3 id="Step-1-取二进制：checksum-不是可选项"><a href="#Step-1-取二进制：checksum-不是可选项" class="headerlink" title="Step 1 取二进制：checksum 不是可选项"></a>Step 1 取二进制：checksum 不是可选项</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 下载 release 资产 + 校验清单，比对后再解包</span></span><br><span class="line"><span class="built_in">sha256sum</span> github-mcp-server_2.3.0_linux_amd64.tar.gz</span><br><span class="line">grep linux_amd64 github-mcp-server_2.3.0_checksums.txt</span><br><span class="line">tar xzf github-mcp-server_2.3.0_linux_amd64.tar.gz</span><br><span class="line"><span class="built_in">mv</span> github-mcp-server &lt;你的 agent 目录&gt;/tools/bin/ &amp;&amp; <span class="built_in">chmod</span> 755 &lt;同上&gt;</span><br></pre></td></tr></table></figure>
+
+<p>我这边额外多一道：release 资产挂在 <code>objects.githubusercontent.com</code>，服务器直连超时，只能走自己的 Cloudflare 网关代理。代理必须<strong>二进制透传</strong>——如果链路上有任何”转文本 &#x2F; 压缩改写”，tar 包会烂在手里，而且报错长得像下载中断，不像编码问题。</p>
+<h3 id="Step-2-配置形状：-toolsets-白名单-VAR-间接引用"><a href="#Step-2-配置形状：-toolsets-白名单-VAR-间接引用" class="headerlink" title="Step 2 配置形状：--toolsets 白名单 + ${VAR} 间接引用"></a>Step 2 配置形状：<code>--toolsets</code> 白名单 + <code>${VAR}</code> 间接引用</h3><figure class="highlight yaml"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">github:</span></span><br><span class="line">  <span class="attr">command:</span> <span class="string">&lt;绝对路径&gt;/tools/bin/github-mcp-server</span></span><br><span class="line">  <span class="attr">args:</span></span><br><span class="line">    <span class="bullet">-</span> <span class="string">stdio</span></span><br><span class="line">    <span class="bullet">-</span> <span class="string">--toolsets</span></span><br><span class="line">    <span class="bullet">-</span> <span class="string">default,orgs</span></span><br><span class="line">  <span class="attr">env:</span></span><br><span class="line">    <span class="attr">GITHUB_PERSONAL_ACCESS_TOKEN:</span> <span class="string">$&#123;GITHUB_PERSONAL_ACCESS_TOKEN&#125;</span></span><br><span class="line">  <span class="attr">timeout:</span> <span class="number">60</span></span><br></pre></td></tr></table></figure>
+
+<p>两个关键点：</p>
+<ol>
+<li><strong><code>--toolsets</code> 是白名单，<code>default</code> 不等于”够用”。</strong> <code>--help</code> 明确写了 <code>default</code> 只包含 <code>context / copilot / issues / pull_requests / repos / users</code>，一共 23 个 toolset 要显式点名，<code>all</code> 才是全开。我需要 org 相关能力，所以 <code>default,orgs</code>。最小权限还有两个现成旋钮：<code>--read-only</code> 和 <code>--lockdown-mode</code>。</li>
+<li><strong><code>${VAR}</code> 让密钥永远不进模型视野。</strong> 值留在环境文件里，由宿主注入进程；配置文件正文、Agent 的工具输入、会话日志里都不出现它。这比”事后靠脱敏层帮你遮住”干净得多——脱敏是补救，间接引用是压根不需要补救。</li>
+</ol>
+<h3 id="Step-3-验证：别跑-version，跑-stdio-握手"><a href="#Step-3-验证：别跑-version，跑-stdio-握手" class="headerlink" title="Step 3 验证：别跑 --version，跑 stdio 握手"></a>Step 3 验证：别跑 <code>--version</code>，跑 stdio 握手</h3><p><code>--version</code> 只能证明二进制能执行，证不了三件事：认证是否通了、工具集是不是你要的那套、协议版本能不能谈拢。</p>
+<p>我用的最小握手脚本（写这篇之前又重跑了一遍，文中的数字就是这次实跑的输出）：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">proc = subprocess.Popen([BIN, <span class="string">&quot;stdio&quot;</span>, <span class="string">&quot;--toolsets&quot;</span>, <span class="string">&quot;default,orgs&quot;</span>],</span><br><span class="line">                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,</span><br><span class="line">                        stderr=subprocess.DEVNULL, text=<span class="literal">True</span>)</span><br><span class="line"><span class="comment"># 顺序：initialize → notifications/initialized → tools/list → tools/call get_me</span></span><br><span class="line"><span class="comment"># 断言：serverInfo.version、工具数、get_me 返回的 login</span></span><br></pre></td></tr></table></figure>
+
+<p>这次实跑结果：<code>serverInfo</code> 报 <strong>2.3.0</strong>；<code>tools/list</code> 返回 <strong>47 个工具</strong>；<code>tools/call get_me</code> 正常返回我的账号身份。三步全绿，才算迁移完成。</p>
+<h2 id="3-踩坑记录"><a href="#3-踩坑记录" class="headerlink" title="3. 踩坑记录"></a>3. 踩坑记录</h2><h3 id="坑-1（最反直觉）：脱敏层改的是输入，不是输出，而且回读也看不见"><a href="#坑-1（最反直觉）：脱敏层改的是输入，不是输出，而且回读也看不见" class="headerlink" title="坑 1（最反直觉）：脱敏层改的是输入，不是输出，而且回读也看不见"></a>坑 1（最反直觉）：脱敏层改的是输入，不是输出，而且回读也看不见</h3><p>写这篇之前我做了个可复现的小实验，让 Agent 往探针文件里写一行带”假密钥”的内容：</p>
+<table>
+<thead>
+<tr>
+<th>环节</th>
+<th>观察结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Agent 提交的 <code>write_file</code> 内容</td>
+<td>42 字节</td>
+</tr>
+<tr>
+<td>实际落盘</td>
+<td><strong>21 字节</strong>，那一行变成 <code>TOKEN=***</code></td>
+</tr>
+<tr>
+<td><code>read_file</code> 回读</td>
+<td>还是 <code>TOKEN=***</code>，且写入返回成功</td>
+</tr>
+</tbody></table>
+<p><strong>Agent 自己没有任何信号知道内容被改了。</strong> 返回值是成功，回读也是”一致”的，因为回读同样被遮罩。这类行为在 Agent 运行时里普遍存在，而且上游已经承认：</p>
+<ul>
+<li><a target="_blank" rel="noopener" href="https://github.com/NousResearch/hermes-agent/issues/51141">Issue #51141</a>：<code>write_file</code> 的脱敏把合法的 Python 赋值改坏，导致 API 客户端脚本写不出来；</li>
+<li><a target="_blank" rel="noopener" href="https://github.com/NousResearch/hermes-agent/issues/45447">Issue #45447</a>：直接点名 “<code>security.redact_secrets</code> 不只拦工具<strong>输出</strong>，也拦工具<strong>输入&#x2F;写参数</strong>，写入 <code>.env</code> 的值会被静默截断”，并给出”在脚本里用拼接 &#x2F; <code>chr()</code> 组装”的 workaround；</li>
+<li><a target="_blank" rel="noopener" href="https://github.com/NousResearch/hermes-agent/pull/39001">PR #39001</a>：把脱敏范围收窄到真正的凭证字段。</li>
+</ul>
+<p>有意思的是 #45447 挂着 <code>sweeper:cannot-reproduce</code>（在当前主干上没能复现）的标签——而我 12 月 12 号在这台机器上一次就复现了。<strong>别把”上游没能复现”读成”这事不存在”</strong>，标签往往只代表复现路径没对上。</p>
+<p>对策，按优先级排：</p>
+<ol>
+<li><strong>让密钥根本不进模型视野</strong>：配置里只写 <code>${VAR}</code>，值由环境注入。这一步做了，后面三条多半用不上。</li>
+<li><strong>必须在脚本里构造密钥时，用拼接 &#x2F; <code>chr()</code> 组装</strong>，不要把完整字面量塞进 <code>write_file</code> &#x2F; <code>echo</code> &#x2F; 重定向。</li>
+<li><strong>写完按字节验收，不要按回显验收</strong>：<code>wc -c</code>、<code>sha256sum</code>，或把期望内容也用同样方式算出来比对。回显会被遮罩，字节不会骗你。</li>
+<li><strong>脚本落盘后先 <code>python3 -m py_compile</code> 再执行</strong>：被脱敏改坏的脚本，多数连语法这关都过不去——提前失败比跑一半写坏数据强。</li>
+</ol>
+<h3 id="坑-2：工具改名-工具消失，旧引用不会报错，只会”找不到”"><a href="#坑-2：工具改名-工具消失，旧引用不会报错，只会”找不到”" class="headerlink" title="坑 2：工具改名 + 工具消失，旧引用不会报错，只会”找不到”"></a>坑 2：工具改名 + 工具消失，旧引用不会报错，只会”找不到”</h3><p>官方 Go server 的工具名和旧 npm 包不是一套。12 月 12 号实测 <code>--toolsets default,orgs</code> 的 47 个工具里：</p>
+<table>
+<thead>
+<tr>
+<th>旧包里的名字</th>
+<th>v2.3.0 里</th>
+<th>替代</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>get_issue</code> &#x2F; <code>create_issue</code> &#x2F; <code>update_issue</code></td>
+<td>❌ 不存在</td>
+<td><code>issue_read</code> &#x2F; <code>issue_write</code></td>
+</tr>
+<tr>
+<td><code>get_pull_request</code></td>
+<td>❌ 不存在</td>
+<td><code>pull_request_read</code></td>
+</tr>
+<tr>
+<td><code>get_organization</code> &#x2F; <code>get_org_members</code> &#x2F; <code>list_org_repositories</code></td>
+<td>❌ 上游已移除</td>
+<td>只剩 <code>search_orgs</code> &#x2F; <code>get_teams</code> &#x2F; <code>get_team_members</code></td>
+</tr>
+</tbody></table>
+<p>映射要写进迁移清单，然后 <strong>grep 自己的技能文件和 cron 任务</strong>，把旧工具名换掉。这类坑难查的原因很具体：配置不会报错，Agent 也不会报”配置错误”，它只会说”这个工具不存在”，然后你花半小时怀疑网络、怀疑 token、怀疑人生。</p>
+<h3 id="坑-3：每个-profile-的密钥-scope-是独立的"><a href="#坑-3：每个-profile-的密钥-scope-是独立的" class="headerlink" title="坑 3：每个 profile 的密钥 scope 是独立的"></a>坑 3：每个 profile 的密钥 scope 是独立的</h3><p>多 bot 部署下，secret 的解析根是各自的 <code>HERMES_HOME</code>，profile bot 读自己那份环境文件。<strong>只往主环境文件写一次，四个 profile 全部认证失败</strong>，而主账号一切正常——现象长得像”GitHub 抽风”，其实是 scope 问题。12 月 12 号核对：<code>coder</code> &#x2F; <code>research</code> &#x2F; <code>critic</code> &#x2F; <code>writer</code> 四份都有这个变量，<code>edu</code> &#x2F; <code>stock</code> 没有（它们不挂 GitHub MCP，这是应该的，别顺手全塞）。</p>
+<h3 id="坑-4：把测试脚本自己的-bug-当成配置坏了"><a href="#坑-4：把测试脚本自己的-bug-当成配置坏了" class="headerlink" title="坑 4：把测试脚本自己的 bug 当成配置坏了"></a>坑 4：把测试脚本自己的 bug 当成配置坏了</h3><p>第一次跑握手脚本时 GitHub 报 <code>invalid header field value for &quot;Authorization&quot;</code>。我第一反应是回去翻配置。真正原因是脚本从环境文件逐行读值时<strong>没有 <code>strip()</code></strong>，行尾换行被塞进了 header。教训只有一句：<strong>验证脚本本身也要被验证</strong>，否则它会把一个健康的环境判成坏的。</p>
+<h3 id="坑-5：一个-PAT-有-N-个副本，轮换必须一起处理"><a href="#坑-5：一个-PAT-有-N-个副本，轮换必须一起处理" class="headerlink" title="坑 5：一个 PAT 有 N 个副本，轮换必须一起处理"></a>坑 5：一个 PAT 有 N 个副本，轮换必须一起处理</h3><p>同一个 PAT 同时存在于 <code>~/.git-credentials</code> 和各份环境文件的 <code>GITHUB_TOKEN</code> 里。只换 MCP 那一处，第二天 <code>git push</code> 就断。动手前先做一次”副本清点”（哪些地方有它、各自被谁消费），并且给每份文件留 <code>*.bak-&lt;日期&gt;-&lt;事由&gt;</code>：这次迁移落了 10 个备份文件，5 份配置 + 5 份环境文件。</p>
+<h2 id="4-总结"><a href="#4-总结" class="headerlink" title="4. 总结"></a>4. 总结</h2><p><strong>行动清单</strong>（换 MCP server 或做密钥治理时照抄）：</p>
+<ol>
+<li><strong>审计</strong>：把所有 MCP 配置里的归档包名 &#x2F; 旧镜像名当依赖漏洞搜一遍，搜的时候排除 backups 与 logs。</li>
+<li><strong>校验</strong>：二进制必下载 <code>checksums.txt</code> 比对 sha256 再解包；走代理时确认代理二进制透传。</li>
+<li><strong>间接引用</strong>：配置里只写 <code>${VAR}</code>，密钥不进配置正文，也就不进模型上下文。</li>
+<li><strong>白名单显式化</strong>：<code>--toolsets</code> 按需要点名（<code>default</code> 不含 <code>orgs</code>），能加 <code>--read-only</code> 就加。</li>
+<li><strong>e2e 验证</strong>：stdio 握手 + 断言身份与工具数，而不是 <code>--version</code>。</li>
+<li><strong>字节验收</strong>：任何”写密钥&#x2F;写配置”的动作，落盘后用 <code>wc -c</code> &#x2F; <code>sha256sum</code> 确认，并且先 <code>py_compile</code> 再跑脚本。</li>
+</ol>
+<p>一句话结论：<strong>脱敏层的输出你会在屏幕上看到 <code>***</code>，脱敏层的输入你什么都看不到。</strong> 凡是”改了却看不见”的地方，都要用字节和哈希去确认，不要相信回显。</p>
+<hr>
+<p><strong>相关链接</strong></p>
+<ul>
+<li><a target="_blank" rel="noopener" href="https://github.com/github/github-mcp-server">github&#x2F;github-mcp-server（官方 Go 实现）</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/modelcontextprotocol/servers-archived">modelcontextprotocol&#x2F;servers-archived（含已归档的旧 reference server 源码）</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/NousResearch/hermes-agent/issues/45447">Hermes Issue #45447：redact_secrets 对写路径的静默副作用</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/NousResearch/hermes-agent/issues/51141">Hermes Issue #51141：write_file 脱敏改坏合法赋值</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/daniel-sc/contextveil">ContextVeil：按”精确值”而不是按模式脱敏的开源思路</a></li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://boke.studyai.ltd">颂雅风</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://boke.studyai.ltd/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/">https://boke.studyai.ltd/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://boke.studyai.ltd" target="_blank">颂雅风的博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E5%B7%A5%E7%A8%8B%E5%AE%9E%E8%B7%B5/">工程实践</a><a class="post-meta__tags" href="/tags/MCP/">MCP</a><a class="post-meta__tags" href="/tags/%E8%B8%A9%E5%9D%91%E5%AE%9E%E5%BD%95/">踩坑实录</a><a class="post-meta__tags" href="/tags/GitHub-MCP/">GitHub MCP</a><a class="post-meta__tags" href="/tags/%E5%AF%86%E9%92%A5%E7%AE%A1%E7%90%86/">密钥管理</a><a class="post-meta__tags" href="/tags/Agent-%E5%AE%89%E5%85%A8/">Agent 安全</a></div><div class="post-share"><div class="social-share" data-image="/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png" data-sites="wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"><img class="cover" src="/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png" onerror="onerror=null;src='/img/404.jpg'" alt="cover of previous post"><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</div></div><div class="info-2"><div class="info-item-1"> 读完这篇你能带走三样东西：一套给仓库文件分类的判据（哪些是资产、哪些是缓存、哪些是依赖），一套「每日快照不污染主干」的 orphan 分支快照方案（含可直接抄的脚本片段），以及四个我在 12 月 3 号一天里连续踩到的 git 机制坑——commit-tree、gitlink、幂等重跑、符号链接对账。  1. 缘起 — 一次瘦身留下的两个残局11 月 22 号我做了件当时看起来很漂亮的事：把备份仓库从 740MB 瘦到 6.4MB。手段是 git filter-repo --invert-paths 砍掉快照历史，顺手往 .gitignore 里补了一批「大二进制」通配符： 12345678hermes_backup/blog/source/img/*.png*.jpg*.jpeg*.svg*.db*.bundle  写的时候很爽，一行一个类别，看着像模像样。问题在于 *.png &#x2F; *.svg 这种通配符不区分「这张图是什么」——它把我的博客封面图和插图（blog/source/img/）也一并扫进了「不要跟踪」的桶里。 12 月 3 号我做例行核查，发现首页上一批...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"><img class="cover" src="/img/cover-2026-11-28-git-backup-repo-bloat-slim.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-28</div><div class="info-item-2">把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：一个每天自动备份配置的 git 仓库，悄悄膨胀到 740MB，.git 里躺着 100MB 的 pack 文件，跨洋 push 还要 10 多分钟。本文记录我用 git-filter-repo 把历史从 740MB 砍到 6.4MB、并借 Cloudflare 网关把 force-push 干到 17 秒的全过程。  1. 缘起我的服务器上跑着 Hermes Agent，它有个自动备份机制：每天把 AI Agent 的配置、技能、插件、记忆、数据库整个打包，commit 进一个 git 仓库并推送到 GitHub。设计很合理——git clone 到新机器、跑个恢复脚本就能还原整个环境。 直到有一天我发现仓库越来越不对劲。git count-objects -vH 一看： 12$ du -sh .git/objects/pack776M    .git/objects/pack  一个”备份配置”的仓库，.git 里躺了 776MB。更夸张的是，顺着历史翻最大的几个对象： 1234104088907  hermes_backup/checkpoints/store/...</div></div></div></a><a class="pagination-related" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"><img class="cover" src="/img/cover-2026-11-25-qgs-rebuild-from-ruins.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-25</div><div class="info-item-2">源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建</div></div><div class="info-2"><div class="info-item-1"> 一句话摘要：Hermes Agent 的质量门禁 QGS 源码意外丢失，pip install qgs 下到一个流体动力学库。我不得不从零手写 7 个文件重建整个包，并顺带验证了一个更深的道理：对于核心基础设施，永远不要信任 PyPI 上的同名包。   1. 缘起 — 一个”应该很简单”的恢复任务2026 年 11 月 23 日，我发现质量门禁系统的源码目录不在了——只剩下了运行时数据（运行状态、会话历史、任务数据库），而核心的 Python 模块全部消失。 QGS（Quality Gate System）是 Hermes Agent 的质量门禁插件，每次复杂任务输出前自动评分，低于阈值就阻断。它是生产环境里最关键的基础设施之一。没有它，所有 cron 任务和实时对话的输出都失去了最后一道质量保障。 我的第一反应很自然： 1pip3 install qgs  三秒钟后，安装完成了。然后我尝试 import： 1import qgs  什么也没报错。太好了。 直到我第一次真正调用 QGS 的插件功能时，发现它根本不是我熟悉的那个 QGS。这个 PyPI 上的 qgs 是一个准地转...</div></div></div></a><a class="pagination-related" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"><img class="cover" src="/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-05</div><div class="info-item-2">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</div></div><div class="info-2"><div class="info-item-1"> 读完这篇你能带走三样东西：一套给仓库文件分类的判据（哪些是资产、哪些是缓存、哪些是依赖），一套「每日快照不污染主干」的 orphan 分支快照方案（含可直接抄的脚本片段），以及四个我在 12 月 3 号一天里连续踩到的 git 机制坑——commit-tree、gitlink、幂等重跑、符号链接对账。  1. 缘起 — 一次瘦身留下的两个残局11 月 22 号我做了件当时看起来很漂亮的事：把备份仓库从 740MB 瘦到 6.4MB。手段是 git filter-repo --invert-paths 砍掉快照历史，顺手往 .gitignore 里补了一批「大二进制」通配符： 12345678hermes_backup/blog/source/img/*.png*.jpg*.jpeg*.svg*.db*.bundle  写的时候很爽，一行一个类别，看着像模像样。问题在于 *.png &#x2F; *.svg 这种通配符不区分「这张图是什么」——它把我的博客封面图和插图（blog/source/img/）也一并扫进了「不要跟踪」的桶里。 12 月 3 号我做例行核查，发现首页上一批...</div></div></div></a><a class="pagination-related" href="/2026/10/21/2026-10-21-llm-gateway-false-free-catalog-gate/" title="auto 路由选中了阿拉伯语 TTS 模型：LLM 网关三层「假免费」陷阱排查实录"><img class="cover" src="/img/cover-2026-10-21-llm-gateway-false-free-catalog-gate.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-21</div><div class="info-item-2">auto 路由选中了阿拉伯语 TTS 模型：LLM 网关三层「假免费」陷阱排查实录</div></div><div class="info-2"><div class="info-item-1"> 一个 slice(0, 8) 让 groq 的阿拉伯语 TTS 模型成了 auto 路由主选；cost_per_1k = 0.001 常量让免费与付费在分数上平级；没有价格 = 免费 的推断让 893 条模型全部判免费（nvidia 81、electronhub 631）。我们用「签名目录 + in_catalog 硬门控」把 auto 候选从 893 清洗到 395，假阳性清零。完整复盘三层根因、修复代码、部署实测与踩坑边界。   1. 缘起 — 用户报「未知错误」，抓包发现 auto 返回了 orpheus-arabic-saudi10 月 20 日早，用户反馈：「auto 功能有问题，应该自动筛选可用的免费模型，而不是随意找几个模型来轮换」。聊天窗口显示 common.unknownError = &quot;未知错误&quot;，可上游真实返回的是 403 或「requires terms acceptance」。 开启调试日志后发现：auto 真正路由的模型是 canopylabs/orpheus-arabic-saudi —— 一个阿拉伯语 TTS 模型，根本不支持...</div></div></div></a><a class="pagination-related" href="/2026/06/19/2026-06-19-stock-mcp-server-intro/" title="用 MCP 重新定义股票分析：手把手拆解 stock-mcp-server"><img class="cover" src="https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=1600&h=900&fit=crop&q=80" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-19</div><div class="info-item-2">用 MCP 重新定义股票分析：手把手拆解 stock-mcp-server</div></div><div class="info-2"><div class="info-item-1">一、背景：MCP 协议与「让 AI 真正懂投资」如果你关注过 2024 年以来的 AI 工程领域，那一定对 MCP（Model Context Protocol） 不陌生。这是 Anthropic 提出的一个开放协议，核心思路很简单——让 LLM 能像调用函数一样调用外部工具。从最初的 Claude Desktop 一路演化到 Cursor、Cline 等 IDE，MCP 正在成为 LLM 与现实世界交互的事实标准。 但问题来了：现成的 MCP Server 多半停留在「查天气、读文件」这种玩具级 demo。真正面向金融场景的优质实现凤毛麟角。 stock-mcp-server 正是为了填补这个空白而生的：一个面向股票分析的 MCP Server，覆盖 A 股、美股、港股三大市场，把行情数据、技术指标、AI 决策、风险检测、策略回测——全塞进 12 个 MCP 工具里，让你的 AI 助手瞬间升级为「初级分析师」。 二、四大功能亮点1. 🌟 AI 决策仪表盘：把数据喂给 LLM，让它「出报告」这是整个项目最让我眼前一亮的工具。调用 analyze_stock_ai 工具，服务器会...</div></div></div></a><a class="pagination-related" href="/2026/07/08/2026-07-08-ai-agent-save-game-checkpoint/" title="AI 会话失忆终结者：我们用 200 行代码给 Agent 装了自动存档"><img class="cover" src="/img/cover-ai-agent-checkpoint.png" alt="cover"><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-07-08</div><div class="info-item-2">AI 会话失忆终结者：我们用 200 行代码给 Agent 装了自动存档</div></div><div class="info-2"><div class="info-item-1">引言：那个摔电脑的瞬间上个月我在调试一个自动化脚本，跟 AI 来回拉扯了大概三个小时——把逻辑理顺了、异常处理写好了、连测试用例都跑了一遍。中间接了个电话，回来不小心把页面关了。 再打开，AI 问我：”你好，有什么我可以帮助你的？” 那一刻我真想摔电脑。   这个场景你一定不陌生。AI Agent 的会话无状态是个被严重低估的问题。Demo 里一切都美好——Agent 能自主执行、能调用工具、能分析数据。但一到生产环境，你的浏览器崩了、网络断了、或者只是不小心刷新了页面——一切归零。 你跟 AI 说的上下文、它做了多少步、哪些已经确认过了、下一步要做什么——全不记得。每次重新开始都要从头说起，比我自己干还累。 这还不是最糟的。如果你在跑一个需要数小时的自动化任务（数据清洗、策略回测、批量部署），一次进程崩溃可能导致几个小时的工作白费。 我们花了些时间认真解决了这个问题，最终产出了一个不到 500 行的轻量系统。本文记录它的设计和实现，你可以直接抄走用在自己的项目里。  问题分解：AI Agent 为什么记不住”自己做到哪了”？传统应用程序的状态管理是成熟的——数据库事务、日志重放...</div></div></div></a></div></div><hr class="custom-hr"/><div id="post-comment"><div class="comment-head"><div class="comment-headline"><i class="fas fa-comments fa-fw"></i><span> 评论</span></div></div><div class="comment-wrap"><div><div id="giscus-wrap"></div></div></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/avatar-tech.svg" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">颂雅风</div><div class="author-info-description">颂雅风的个人博客，分享技术学习、生活思考和知识积累</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">107</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">270</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">35</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/yadinae"><i class="fab fa-github"></i><span>Follow Me</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/yadinae" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">🌌 探索无限知识宇宙</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#1-%E7%BC%98%E8%B5%B7-%E2%80%94-%E4%B8%80%E4%B8%AA%E8%BF%98%E5%9C%A8%E6%AD%A3%E5%B8%B8%E8%B7%91%E7%9A%84%E6%AD%BB%E5%8C%85"><span class="toc-number">1.</span> <span class="toc-text">1. 缘起 — 一个还在正常跑的死包</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#2-%E6%A0%B8%E5%BF%83%E6%96%B9%E6%B3%95-%E2%80%94-%E5%9B%9B%E6%AD%A5%E8%BF%81%E7%A7%BB-%E4%B8%80%E6%9D%A1%E7%BA%AA%E5%BE%8B"><span class="toc-number">2.</span> <span class="toc-text">2. 核心方法 — 四步迁移 + 一条纪律</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#Step-0-%E5%AE%A1%E8%AE%A1%EF%BC%9A%E6%8A%8A%E5%BD%92%E6%A1%A3%E5%8C%85%E5%90%8D%E5%BD%93%E4%BE%9D%E8%B5%96%E6%BC%8F%E6%B4%9E%E6%9D%A5%E6%90%9C"><span class="toc-number">2.1.</span> <span class="toc-text">Step 0 审计：把归档包名当依赖漏洞来搜</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Step-1-%E5%8F%96%E4%BA%8C%E8%BF%9B%E5%88%B6%EF%BC%9Achecksum-%E4%B8%8D%E6%98%AF%E5%8F%AF%E9%80%89%E9%A1%B9"><span class="toc-number">2.2.</span> <span class="toc-text">Step 1 取二进制：checksum 不是可选项</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Step-2-%E9%85%8D%E7%BD%AE%E5%BD%A2%E7%8A%B6%EF%BC%9A-toolsets-%E7%99%BD%E5%90%8D%E5%8D%95-VAR-%E9%97%B4%E6%8E%A5%E5%BC%95%E7%94%A8"><span class="toc-number">2.3.</span> <span class="toc-text">Step 2 配置形状：--toolsets 白名单 + ${VAR} 间接引用</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Step-3-%E9%AA%8C%E8%AF%81%EF%BC%9A%E5%88%AB%E8%B7%91-version%EF%BC%8C%E8%B7%91-stdio-%E6%8F%A1%E6%89%8B"><span class="toc-number">2.4.</span> <span class="toc-text">Step 3 验证：别跑 --version，跑 stdio 握手</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#3-%E8%B8%A9%E5%9D%91%E8%AE%B0%E5%BD%95"><span class="toc-number">3.</span> <span class="toc-text">3. 踩坑记录</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-1%EF%BC%88%E6%9C%80%E5%8F%8D%E7%9B%B4%E8%A7%89%EF%BC%89%EF%BC%9A%E8%84%B1%E6%95%8F%E5%B1%82%E6%94%B9%E7%9A%84%E6%98%AF%E8%BE%93%E5%85%A5%EF%BC%8C%E4%B8%8D%E6%98%AF%E8%BE%93%E5%87%BA%EF%BC%8C%E8%80%8C%E4%B8%94%E5%9B%9E%E8%AF%BB%E4%B9%9F%E7%9C%8B%E4%B8%8D%E8%A7%81"><span class="toc-number">3.1.</span> <span class="toc-text">坑 1（最反直觉）：脱敏层改的是输入，不是输出，而且回读也看不见</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-2%EF%BC%9A%E5%B7%A5%E5%85%B7%E6%94%B9%E5%90%8D-%E5%B7%A5%E5%85%B7%E6%B6%88%E5%A4%B1%EF%BC%8C%E6%97%A7%E5%BC%95%E7%94%A8%E4%B8%8D%E4%BC%9A%E6%8A%A5%E9%94%99%EF%BC%8C%E5%8F%AA%E4%BC%9A%E2%80%9D%E6%89%BE%E4%B8%8D%E5%88%B0%E2%80%9D"><span class="toc-number">3.2.</span> <span class="toc-text">坑 2：工具改名 + 工具消失，旧引用不会报错，只会”找不到”</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-3%EF%BC%9A%E6%AF%8F%E4%B8%AA-profile-%E7%9A%84%E5%AF%86%E9%92%A5-scope-%E6%98%AF%E7%8B%AC%E7%AB%8B%E7%9A%84"><span class="toc-number">3.3.</span> <span class="toc-text">坑 3：每个 profile 的密钥 scope 是独立的</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-4%EF%BC%9A%E6%8A%8A%E6%B5%8B%E8%AF%95%E8%84%9A%E6%9C%AC%E8%87%AA%E5%B7%B1%E7%9A%84-bug-%E5%BD%93%E6%88%90%E9%85%8D%E7%BD%AE%E5%9D%8F%E4%BA%86"><span class="toc-number">3.4.</span> <span class="toc-text">坑 4：把测试脚本自己的 bug 当成配置坏了</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-5%EF%BC%9A%E4%B8%80%E4%B8%AA-PAT-%E6%9C%89-N-%E4%B8%AA%E5%89%AF%E6%9C%AC%EF%BC%8C%E8%BD%AE%E6%8D%A2%E5%BF%85%E9%A1%BB%E4%B8%80%E8%B5%B7%E5%A4%84%E7%90%86"><span class="toc-number">3.5.</span> <span class="toc-text">坑 5：一个 PAT 有 N 个副本，轮换必须一起处理</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#4-%E6%80%BB%E7%BB%93"><span class="toc-number">4.</span> <span class="toc-text">4. 总结</span></a></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item"><a class="thumbnail" href="/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/" title="我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透"><img src="/img/cover-2026-12-12-agent-redactor-mcp-github-migration.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透"/></a><div class="content"><a class="title" href="/2026/12/12/2026-12-12-agent-redactor-mcp-github-migration/" title="我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透">我写的密钥落盘只剩 ***：GitHub MCP 迁移，把 Agent 的信任边界照了个透</a><time datetime="2026-12-12T02:00:00.000Z" title="发表于 2026-12-12 10:00:00">2026-12-12</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"><img src="/img/cover-2026-12-05-gitignore-wildcard-orphan-snapshot.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支"/></a><div class="content"><a class="title" href="/2026/12/05/2026-12-05-gitignore-wildcard-orphan-snapshot/" title="一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支">一条 .gitignore 通配符吃掉 62 张图，每日快照又长回 777MB——我把备份拆成 orphan 分支</a><time datetime="2026-12-05T02:00:00.000Z" title="发表于 2026-12-05 10:00:00">2026-12-05</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/12/02/2026-12-02-llm-gateway-d1-quota-watchdog/" title="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录"><img src="/img/cover-2026-12-02-llm-gateway-d1-quota-watchdog.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录"/></a><div class="content"><a class="title" href="/2026/12/02/2026-12-02-llm-gateway-d1-quota-watchdog/" title="网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录">网关被自己的免费配额打挂：一次 D1 配额墙故障与 no_agent 看门狗实录</a><time datetime="2026-12-02T02:30:00.000Z" title="发表于 2026-12-02 10:30:00">2026-12-02</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"><img src="/img/cover-2026-11-28-git-backup-repo-bloat-slim.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录"/></a><div class="content"><a class="title" href="/2026/11/28/2026-11-28-git-backup-repo-bloat-slim/" title="把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录">把一个 740MB 的 git 备份仓库瘦到 6.4MB——历史膨胀与跨洋 push 的治理实录</a><time datetime="2026-11-28T02:00:00.000Z" title="发表于 2026-11-28 10:00:00">2026-11-28</time></div></div><div class="aside-list-item"><a class="thumbnail" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"><img src="/img/cover-2026-11-25-qgs-rebuild-from-ruins.png" onerror="this.onerror=null;this.src='/img/404.jpg'" alt="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建"/></a><div class="content"><a class="title" href="/2026/11/25/2026-11-25-qgs-rebuild-from-ruins/" title="源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建">源码丢失、PyPI 下错包——我把 AI Agent 质量门禁从一片废墟里重建</a><time datetime="2026-11-25T02:00:00.000Z" title="发表于 2026-11-25 10:00:00">2026-11-25</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 颂雅风</span><span class="framework-info"><span>框架 </span><a target="_blank" rel="noopener" href="https://hexo.io">Hexo 8.1.1</a><span class="footer-separator">|</span><span>主题 </span><a target="_blank" rel="noopener" href="https://github.com/jerryc127/hexo-theme-butterfly">Butterfly 5.5.4</a></span></div><div class="footer_custom_text">Powered by <a href="https://hexo.io" target="_blank">Hexo</a> & <a href="https://butterfly.js.org" target="_blank">Butterfly</a> Theme</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><a id="to_comment" href="#post-comment" title="前往评论"><i class="fas fa-comments"></i></a><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="https://cdn.jsdelivr.net/npm/hexo-theme-butterfly@5.5.4/source/js/utils.min.js"></script><script src="https://cdn.jsdelivr.net/npm/hexo-theme-butterfly@5.5.4/source/js/main.min.js"></script><div class="js-pjax"><script>(() => {
+  const isShuoshuo = GLOBAL_CONFIG_SITE.pageType === 'shuoshuo'
+  const option = {"data-mapping":"pathname","data-strict":0,"data-reactions-enabled":1,"data-emit-metadata":0,"data-input-position":"top","data-lang":"zh-CN","data-loading":"lazy"}
+
+  const getGiscusTheme = theme => theme === 'dark' ? 'dark' : 'light'
+
+  const createScriptElement = config => {
+    const ele = document.createElement('script')
+    Object.entries(config).forEach(([key, value]) => {
+      ele.setAttribute(key, value)
+    })
+    return ele
+  }
+
+  const loadGiscus = (el = document, key) => {
+    const mappingConfig = isShuoshuo
+      ? { 'data-mapping': 'specific', 'data-term': key }
+      : { 'data-mapping': (option && option['data-mapping']) || 'pathname' }
+
+    const giscusConfig = {
+      src: 'https://giscus.app/client.js',
+      'data-repo': 'yadinae/yadinae.github.io',
+      'data-repo-id': 'R_kgDORMx6OQ',
+      'data-category-id': 'DIC_kwDORMx6Oc4C3f7M',
+      'data-theme': getGiscusTheme(document.documentElement.getAttribute('data-theme')),
+      'data-reactions-enabled': '1',
+      crossorigin: 'anonymous',
+      async: true,
+      ...option,
+      ...mappingConfig
+    }
+
+    const scriptElement = createScriptElement(giscusConfig)
+
+    el.querySelector('#giscus-wrap').appendChild(scriptElement)
+
+    if (isShuoshuo) {
+      window.shuoshuoComment.destroyGiscus = () => {
+        if (el.children.length) {
+          el.innerHTML = ''
+          el.classList.add('no-comment')
+        }
+      }
+    }
+  }
+
+  const changeGiscusTheme = theme => {
+    const iframe = document.querySelector('#giscus-wrap iframe')
+    if (iframe) {
+      const message = {
+        giscus: {
+          setConfig: {
+            theme: getGiscusTheme(theme)
+          }
+        }
+      }
+      iframe.contentWindow.postMessage(message, 'https://giscus.app')
+    }
+  }
+
+  btf.addGlobalFn('themeChange', changeGiscusTheme, 'giscus')
+
+  if (isShuoshuo) {
+    'Giscus' === 'Giscus'
+      ? window.shuoshuoComment = { loadComment: loadGiscus }
+      : window.loadOtherComment = loadGiscus
+    return
+  }
+
+  if ('Giscus' === 'Giscus' || !false) {
+    if (false) btf.loadComment(document.getElementById('giscus-wrap'), loadGiscus)
+    else loadGiscus()
+  } else {
+    window.loadOtherComment = loadGiscus
+  }
+})()</script></div></div></body></html>
